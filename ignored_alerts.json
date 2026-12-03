@@ -1,0 +1,8 @@
+{
+  "NASDAQ:COST": {
+    "override_until": "2026-01-01",
+    "ignored_value": 15.0,
+    "tolerance_pct": 0.15,
+    "reason": "Example expired entry: suppresses special-dividend spikes near $15.00 until override_until."
+  }
+}
