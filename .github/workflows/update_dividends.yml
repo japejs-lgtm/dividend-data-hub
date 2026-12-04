@@ -1,9 +1,10 @@
+
 name: Update Dividend Data
 
 on:
   schedule:
-    # Runs daily at 06:15 UTC; with ~615 tickers and REFRESH_DAYS=14,
-    # --limit 45 keeps every ticker fresh while staying well within free search quotas.
+    # Runs daily at 06:15 UTC; with REFRESH_DAYS=30 and --limit 50,
+    # up to 1,500 tickers stay fresh on a rolling 30-day cycle.
     - cron: "15 6 * * *"
 
   workflow_dispatch:
@@ -11,12 +12,17 @@ on:
       limit:
         description: "Max tickers to update this run (0 = unlimited)"
         required: false
-        default: "45"
+        default: "100"
+        type: string
+      workers:
+        description: "Parallel worker threads"
+        required: false
+        default: "6"
         type: string
       refresh_days:
         description: "Refresh tickers older than N days"
         required: false
-        default: "14"
+        default: "30"
         type: string
       tier:
         description: "Which ticker bucket to process"
@@ -27,16 +33,11 @@ on:
           - all
           - simple
           - complex
-      simple_model:
-        description: "Override Simple-tier model (blank = gemini-2.5-flash-lite)"
+      use_yfinance:
+        description: "Use free yfinance pre-pass for Simple US tickers"
         required: false
-        default: ""
-        type: string
-      complex_model:
-        description: "Override Complex-tier model (blank = gemini-3.5-flash-lite)"
-        required: false
-        default: ""
-        type: string
+        default: true
+        type: boolean
       force:
         description: "Force refresh even if within refresh_days"
         required: false
@@ -75,13 +76,16 @@ jobs:
       - name: Run dividend updater
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_SIMPLE_MODEL: ${{ inputs.simple_model || vars.GEMINI_SIMPLE_MODEL || '' }}
-          GEMINI_COMPLEX_MODEL: ${{ inputs.complex_model || vars.GEMINI_COMPLEX_MODEL || '' }}
-          REFRESH_DAYS: ${{ inputs.refresh_days || vars.REFRESH_DAYS || '14' }}
+          GEMINI_SIMPLE_MODEL: ${{ vars.GEMINI_SIMPLE_MODEL || '' }}
+          GEMINI_COMPLEX_MODEL: ${{ vars.GEMINI_COMPLEX_MODEL || '' }}
+          REFRESH_DAYS: ${{ inputs.refresh_days || vars.REFRESH_DAYS || '30' }}
         run: |
-          CMD=(python update_dividends.py --limit "${{ inputs.limit || '45' }}" --tier "${{ inputs.tier || 'all' }}")
+          CMD=(python update_dividends.py --limit "${{ inputs.limit || '50' }}" --workers "${{ inputs.workers || '6' }}" --tier "${{ inputs.tier || 'all' }}")
           if [ "${{ inputs.force }}" = "true" ]; then
             CMD+=(--force)
+          fi
+          if [ "${{ inputs.use_yfinance }}" = "false" ]; then
+            CMD+=(--no-yfinance)
           fi
           echo "Running: ${CMD[*]}"
           "${CMD[@]}"
