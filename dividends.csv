@@ -1,4 +1,4 @@
-exchange_ticker,ticker,exchange,dividend_currency,annual_dividend_per_share,dividend_yield,last_updated
+exchange_ticker,ticker,exchange,dividend_currency,annual_dividend_per_share,ex_dividend_date,last_updated
 BATS:CBOE,CBOE,BATS,USD,3.4400,0.009300,2026-12-04
 CVE:DEC,DEC,CVE,CAD,0.0000,0.000000,2026-12-04
 CVE:HME,HME,CVE,CAD,0.1000,0.044600,2026-12-04
