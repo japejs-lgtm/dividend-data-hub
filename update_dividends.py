@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Automated Dividend Data Pipeline
---------------------------------
-Fetches regular annualized dividend data via the Google GenAI SDK with
-Grounding with Google Search and Structured Outputs, updates `dividends.csv`
-for routine changes, and stages flagged anomalies for GitHub Pull Request review.
+Automated Dividend Data Pipeline (Tiered Model Routing + Auto-Escalation)
+-------------------------------------------------------------------------
+- Routes straightforward US tickers to SIMPLE_MODEL_NAME (gemini-2.5-flash-lite)
+- Routes Canadian, UK, international, OTC, and known US ADR/special-dividend
+  tickers to COMPLEX_MODEL_NAME (gemini-3.5-flash-lite)
+- Automatically escalates any Simple-tier anomaly, non-USD US-exchange response,
+  or parse failure to COMPLEX_MODEL_NAME for a second opinion before opening a PR
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import tempfile
 import time
@@ -31,9 +34,10 @@ from pydantic import BaseModel, Field, field_validator
 # =============================================================================
 # Top-Level Configuration Constants (overridable via ENV vars or CLI flags)
 # =============================================================================
-MODEL_NAME: str = "gemini-3.5-flash-lite"
+SIMPLE_MODEL_NAME: str = "gemini-2.5-flash-lite"
+COMPLEX_MODEL_NAME: str = "gemini-3.5-flash-lite"
 REFRESH_DAYS: int = 7
-DEFAULT_LIMIT: int = 35  # Max tickers per run (0 = unlimited)
+DEFAULT_LIMIT: int = 45  # Max tickers per run (0 = unlimited)
 ANOMALY_THRESHOLD: float = 0.50  # Flag changes strictly greater than ±50%
 DEFAULT_REQUEST_DELAY_SEC: float = 2.0  # Polite spacing between API calls
 MAX_RETRIES: int = 4
@@ -68,7 +72,48 @@ EXCHANGE_SUFFIX_MAP: dict[str, str] = {
     "CPH": ".CO",   # Nasdaq Copenhagen
 }
 
-US_EXCHANGES: set[str] = {"NASDAQ", "NYSE", "NYSEARCA", "NYSEAMERICAN", "BATS"}
+# Exchanges eligible for the Simple tier (all other exchanges default to Complex)
+SIMPLE_US_EXCHANGES: set[str] = {"NASDAQ", "NYSE", "NYSEARCA", "NYSEAMERICAN", "BATS"}
+
+# Exchanges that should receive the US-ADR prompt hint
+US_ADR_HINT_EXCHANGES: set[str] = SIMPLE_US_EXCHANGES | {"OTCMKTS", "OTCBB"}
+
+# US-listed ADRs, LPs/MLPs, or frequent special-dividend payers routed directly to Complex.
+# (Even if you forget to add a new US ADR here, automatic escalation catches issues!)
+COMPLEX_TICKERS: set[str] = {
+    # Currently in your CSV
+    "NYSE:TSM",
+    "NYSE:NVO",
+    "NYSE:BTI",
+    "NASDAQ:OMAB",
+    "NYSE:HESM",
+    "NASDAQ:COST",
+    "NYSE:PGR",
+    "NASDAQ:CME",
+    # Common US-listed ADRs & special-dividend stocks you might add later
+    "NASDAQ:ASML",
+    "NASDAQ:AZN",
+    "NASDAQ:SNY",
+    "NASDAQ:VOD",
+    "NYSE:BABA",
+    "NYSE:BHP",
+    "NYSE:BP",
+    "NYSE:DEO",
+    "NYSE:EC",
+    "NYSE:GSK",
+    "NYSE:HSBC",
+    "NYSE:INFY",
+    "NYSE:MAIN",
+    "NYSE:PBR",
+    "NYSE:RIO",
+    "NYSE:SAP",
+    "NYSE:SHEL",
+    "NYSE:SONY",
+    "NYSE:TM",
+    "NYSE:TTE",
+    "NYSE:UL",
+    "NYSE:VALE",
+}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -142,11 +187,12 @@ class AnomalyRecord:
     new_currency: str
     pct_change_display: str
     reason: str
+    model_used: str
     model_notes: str
 
 
 # =============================================================================
-# Helper Functions
+# Helper & Routing Functions
 # =============================================================================
 def parse_exchange_ticker(row: dict[str, str]) -> tuple[str, str, str]:
     """Ensure exchange_ticker, exchange, and ticker are cleanly populated."""
@@ -164,17 +210,48 @@ def parse_exchange_ticker(row: dict[str, str]) -> tuple[str, str, str]:
     return exchange_ticker, exchange, ticker
 
 
+def classify_ticker_tier(exchange_ticker: str, exchange: str) -> str:
+    """
+    Classify a ticker into 'simple' or 'complex':
+    - Non-US exchanges (TSE, CVE, LON, etc.) & OTC -> 'complex'
+    - Tickers in COMPLEX_TICKERS -> 'complex'
+    - Standard US exchanges (NYSE, NASDAQ, NYSEARCA, BATS) -> 'simple'
+    """
+    if exchange_ticker.upper() in COMPLEX_TICKERS:
+        return "complex"
+    if exchange.upper() in SIMPLE_US_EXCHANGES:
+        return "simple"
+    return "complex"
+
+
+def supports_native_json_with_search(model_name: str) -> bool:
+    """
+    Gemini 3+ models natively support combining `google_search` with
+    `response_mime_type='application/json'` and `response_schema`.
+    Gemini 2.5 models return HTTP 400 when both are combined, so they use
+    grounded JSON-prompting + strict Pydantic validation instead.
+    """
+    lowered = model_name.lower()
+    return not ("gemini-2.5" in lowered or "gemini-2.0" in lowered)
+
+
+def extract_json_object(raw_text: str) -> str:
+    """Extract a clean JSON object string from text that may include markdown fences."""
+    text = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1].strip()
+    return text
+
+
 def map_to_web_ticker(exchange: str, ticker: str) -> str:
     """
     Map Google Finance exchange:ticker syntax to standard financial-site format
     for web search queries while keeping `exchange_ticker` untouched in CSV.
-    Examples:
-        TSE:CSU     -> CSU.TO
-        TSE:BIP.UN  -> BIP-UN.TO
-        CVE:FOO     -> FOO.V
-        LON:ULVR    -> ULVR.L
-        NYSE:BRK.B  -> BRK-B
-        NASDAQ:AAPL -> AAPL
     """
     web_symbol = ticker.replace(".", "-")
     suffix = EXCHANGE_SUFFIX_MAP.get(exchange, "")
@@ -257,10 +334,7 @@ def is_alert_suppressed(
     today: date,
     ignored_alerts: dict[str, dict],
 ) -> tuple[bool, str]:
-    """
-    Check whether an anomaly for `exchange_ticker` is suppressed by `ignored_alerts.json`
-    via an active `override_until` date.
-    """
+    """Check whether an anomaly is suppressed by `ignored_alerts.json` until `override_until`."""
     entry = ignored_alerts.get(exchange_ticker.upper())
     if not entry:
         return False, ""
@@ -273,7 +347,6 @@ def is_alert_suppressed(
     tolerance_pct = float(entry.get("tolerance_pct", 0.15))
     reason = str(entry.get("reason", "Suppressed in ignored_alerts.json"))
 
-    # If no specific ignored_value is configured, suppress any anomaly until override_until
     if ignored_val is None:
         return True, f"Suppressed until {override_until.isoformat()} ({reason})"
 
@@ -296,34 +369,48 @@ def is_alert_suppressed(
 # =============================================================================
 # Gemini Prompt & API Execution
 # =============================================================================
-SYSTEM_INSTRUCTION = """You are a precise institutional financial data analyst specializing in equity dividends.
-You MUST use Google Search to verify the latest official dividend declarations and current dividend yield.
+SYSTEM_INSTRUCTION = """You are a precise institutional financial data analyst specializing in equity, REIT, and ETF dividends.
+You MUST use Google Search to verify the latest official dividend/distribution declarations and current dividend yield.
 Never guess or rely solely on outdated memory.
 
 Follow these strict extraction rules:
 1. REGULAR ANNUALIZED DIVIDENDS ONLY:
    - Compute `annual_dividend_per_share` from the MOST RECENT regular dividend declaration multiplied by its regular payment frequency:
      quarterly × 4, monthly × 12, semi-annual × 2, annual × 1.
+   - For ETFs with variable distributions (e.g., VOO, SCHD, XEQT), use the trailing 12-month regular distributions per share (excluding year-end capital gains distributions) or current regular annualized run-rate.
    - STRICTLY EXCLUDE one-time special dividends, return-of-capital windfalls, or irregular supplemental payouts.
-   - If the company does not pay a regular dividend, return 0.0 for both `annual_dividend_per_share` and `dividend_yield`, and "none" for `payment_frequency`.
+   - If the security does not pay a regular dividend, return 0.0 for both `annual_dividend_per_share` and `dividend_yield`, and "none" for `payment_frequency`.
 
 2. EXACT DIVIDEND PAYMENT CURRENCY:
    - Return the exact currency in which the dividend is actually DECLARED/PAID — NOT necessarily the stock's trading currency.
    - Canadian TSX / TSXV stocks (e.g., TSE:CSU, TSE:CNQ, TSE:BAM, TSE:BIP.UN, TSE:NTR, TSE:AEM) frequently pay dividends in USD even though they trade in CAD. If a Canadian-listed stock declares/pays its dividend in USD, you MUST set `dividend_currency` = "USD" and report the USD amount.
-   - UK stocks (LON:): If a UK stock pays dividends in pence (GBX / GBp), CONVERT pence to British Pounds (GBP) by dividing by 100 and set `dividend_currency` = "GBP" (e.g., 148.5p -> 1.485 GBP). If a UK stock declares dividends in USD or EUR (e.g., Shell, AstraZeneca), report the exact declared currency ("USD" or "EUR") unless paid strictly in GBP.
+   - UK stocks (LON:): If a UK stock pays dividends in pence (GBX / GBp), CONVERT pence to British Pounds (GBP) by dividing by 100 and set `dividend_currency` = "GBP" (e.g., 148.5p -> 1.485 GBP). If a UK stock declares dividends in USD or EUR, report the exact declared currency unless paid strictly in GBP.
 
 3. US-LISTED ADRs:
-   - For US-listed American Depositary Receipts (e.g., NYSE:TSM, NYSE:NVO, NASDAQ:ASML), ALWAYS return `dividend_currency` = "USD" and the annualized USD dividend paid PER ADR SHARE (accounting for the ADR-to-ordinary share ratio), NOT the underlying foreign share's local-currency dividend.
+   - For US-listed American Depositary Receipts (e.g., NYSE:TSM, NYSE:NVO, NYSE:BTI, NASDAQ:OMAB, OTCMKTS:NTDOY), ALWAYS return `dividend_currency` = "USD" and the annualized USD dividend paid PER ADR SHARE (accounting for the ADR-to-ordinary share ratio), NOT the underlying foreign share's local-currency dividend.
 
 4. DIVIDEND YIELD FORMAT:
    - Return `dividend_yield` as a decimal fraction for spreadsheet percentage formatting (e.g., 0.0052 for 0.52%, 0.0385 for 3.85%). Never return 3.85 when you mean 3.85%.
 """
 
+JSON_FALLBACK_INSTRUCTION = (
+    "\n\nReturn ONLY a single valid JSON object (no markdown fences, no prose) with these exact keys:\n"
+    '{"dividend_currency": "USD", "annual_dividend_per_share": 1.04, '
+    '"dividend_yield": 0.0044, "payment_frequency": "quarterly", "notes": "1-sentence source note"}'
+)
 
-def build_ticker_prompt(exchange_ticker: str, exchange: str, ticker: str, web_ticker: str, today: date) -> str:
+
+def build_ticker_prompt(
+    exchange_ticker: str,
+    exchange: str,
+    ticker: str,
+    web_ticker: str,
+    today: date,
+    include_json_format_hint: bool = False,
+) -> str:
     adr_hint = (
         "Note: If this US-listed security is an ADR, report the USD dividend per ADR share."
-        if exchange in US_EXCHANGES
+        if exchange in US_ADR_HINT_EXCHANGES
         else ""
     )
     tsx_hint = (
@@ -337,6 +424,7 @@ def build_ticker_prompt(exchange_ticker: str, exchange: str, ticker: str, web_ti
         else ""
     )
 
+    extra = JSON_FALLBACK_INSTRUCTION if include_json_format_hint else "Return only the verified JSON matching the required schema."
     return (
         f"As of {today.isoformat()}, search live financial sources for the current REGULAR annualized "
         f"dividend per share, dividend currency, and forward dividend yield for:\n"
@@ -344,7 +432,7 @@ def build_ticker_prompt(exchange_ticker: str, exchange: str, ticker: str, web_ti
         f"- Standard Web / Yahoo Finance Ticker: {web_ticker}\n"
         f"- Exchange: {exchange} | Symbol: {ticker}\n\n"
         f"{adr_hint}\n{tsx_hint}\n{uk_hint}\n"
-        f"Return only the verified JSON matching the required schema."
+        f"{extra}"
     ).strip()
 
 
@@ -360,7 +448,7 @@ def normalize_quote(quote: DividendQuote, exchange_ticker: str) -> DividendQuote
         annual_div = annual_div / 100.0
         currency = "GBP"
 
-    # Defensive check: if model returned percentage (e.g. 3.45) instead of decimal (0.0345)
+    # Defensive check: if model returned percentage (e.g., 3.45) instead of decimal (0.0345)
     if div_yield > 1.0:
         logger.warning(
             "%s: dividend_yield=%.4f exceeded 1.0; normalizing percentage -> decimal %.6f",
@@ -370,7 +458,6 @@ def normalize_quote(quote: DividendQuote, exchange_ticker: str) -> DividendQuote
         )
         div_yield = div_yield / 100.0
 
-    # Consistency check for non-dividend payers
     if annual_div <= 0.0:
         annual_div = 0.0
         div_yield = 0.0
@@ -392,33 +479,43 @@ def fetch_dividend_with_retry(
     ticker: str,
     today: date,
 ) -> DividendQuote:
-    """Query Gemini with Google Search grounding + Structured Outputs, retrying on 429/5xx."""
+    """Query Gemini with Google Search grounding + Structured Outputs (with 2.5 compatibility)."""
     web_ticker = map_to_web_ticker(exchange, ticker)
-    prompt = build_ticker_prompt(exchange_ticker, exchange, ticker, web_ticker, today)
-
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        tools=[types.Tool(google_search=types.GoogleSearch())],
-        response_mime_type="application/json",
-        response_schema=DividendQuote,
-        temperature=0.0,
-    )
+    use_native_json = supports_native_json_with_search(model_name)
 
     last_exc: Optional[Exception] = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
+            prompt = build_ticker_prompt(
+                exchange_ticker=exchange_ticker,
+                exchange=exchange,
+                ticker=ticker,
+                web_ticker=web_ticker,
+                today=today,
+                include_json_format_hint=not use_native_json,
+            )
+
+            config_kwargs: dict = {
+                "system_instruction": SYSTEM_INSTRUCTION,
+                "tools": [types.Tool(google_search=types.GoogleSearch())],
+                "temperature": 0.0,
+            }
+            if use_native_json:
+                config_kwargs["response_mime_type"] = "application/json"
+                config_kwargs["response_schema"] = DividendQuote
+
             response = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
-                config=config,
+                config=types.GenerateContentConfig(**config_kwargs),
             )
 
-            # Prefer SDK's native parsed object; fall back to JSON validation of text
-            parsed = getattr(response, "parsed", None)
+            parsed = getattr(response, "parsed", None) if use_native_json else None
             if isinstance(parsed, DividendQuote):
                 quote = parsed
             elif response.text:
-                quote = DividendQuote.model_validate_json(response.text)
+                cleaned = extract_json_object(response.text)
+                quote = DividendQuote.model_validate_json(cleaned)
             else:
                 raise ValueError("Empty response received from Gemini API.")
 
@@ -426,14 +523,26 @@ def fetch_dividend_with_retry(
 
         except APIError as exc:
             last_exc = exc
+            err_str = str(exc)
+            # Automatic fallback if any model rejects response_mime_type with tools
+            if use_native_json and "response mime type" in err_str.lower():
+                logger.warning(
+                    "%s: %s rejected native JSON + google_search; retrying with grounded JSON prompt.",
+                    exchange_ticker,
+                    model_name,
+                )
+                use_native_json = False
+                continue
+
             status_code = getattr(exc, "code", None)
-            is_retryable = status_code in {429, 500, 502, 503, 504} or "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)
+            is_retryable = status_code in {429, 500, 502, 503, 504} or "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
             if not is_retryable or attempt == MAX_RETRIES:
                 raise
             wait_sec = BASE_BACKOFF_SEC * (2 ** (attempt - 1)) + random.uniform(0.5, 2.5)
             logger.warning(
-                "%s: Retryable APIError (code=%s, attempt %d/%d). Sleeping %.1fs...",
+                "%s (%s): Retryable APIError (code=%s, attempt %d/%d). Sleeping %.1fs...",
                 exchange_ticker,
+                model_name,
                 status_code,
                 attempt,
                 MAX_RETRIES,
@@ -447,8 +556,9 @@ def fetch_dividend_with_retry(
                 raise
             wait_sec = BASE_BACKOFF_SEC * attempt
             logger.warning(
-                "%s: Parse/network error (%s, attempt %d/%d). Retrying in %.1fs...",
+                "%s (%s): Parse/network error (%s, attempt %d/%d). Retrying in %.1fs...",
                 exchange_ticker,
+                model_name,
                 exc,
                 attempt,
                 MAX_RETRIES,
@@ -456,7 +566,7 @@ def fetch_dividend_with_retry(
             )
             time.sleep(wait_sec)
 
-    raise RuntimeError(f"Exhausted retries for {exchange_ticker}: {last_exc}")
+    raise RuntimeError(f"Exhausted retries for {exchange_ticker} on {model_name}: {last_exc}")
 
 
 # =============================================================================
@@ -465,19 +575,10 @@ def fetch_dividend_with_retry(
 def evaluate_change(
     old_row: dict[str, str],
     quote: DividendQuote,
+    model_used: str,
     threshold: float = ANOMALY_THRESHOLD,
 ) -> tuple[bool, Optional[AnomalyRecord]]:
-    """
-    Classify a fetched quote as Routine (False, None) or Flagged Anomaly (True, AnomalyRecord).
-
-    Rules:
-    - First-time initialization (missing `last_updated` or blank old dividend): Routine.
-    - Old > 0 and New == 0.0: Flagged Anomaly (sudden $0 drop).
-    - Old > 0 and |New - Old| / Old > threshold (50%): Flagged Anomaly.
-    - Old == 0 (already initialized) and New > 0: Flagged Anomaly (unexpected initiation / potential hallucination).
-    - Old > 0 and currency changed (e.g., USD <-> CAD): Flagged Anomaly.
-    - Otherwise: Routine update.
-    """
+    """Classify a fetched quote as Routine (False, None) or Flagged Anomaly (True, AnomalyRecord)."""
     exchange_ticker = old_row["exchange_ticker"]
     old_div = parse_float(old_row.get("annual_dividend_per_share", ""))
     old_date = parse_iso_date(old_row.get("last_updated", ""))
@@ -489,7 +590,6 @@ def evaluate_change(
     if old_div is None or old_date is None:
         return False, None
 
-    # Sudden drop to $0 from a paying stock
     if old_div > 0.0 and new_div == 0.0:
         return True, AnomalyRecord(
             exchange_ticker=exchange_ticker,
@@ -499,10 +599,10 @@ def evaluate_change(
             new_currency=new_curr,
             pct_change_display="-100.0%",
             reason="Sudden drop to $0.00",
+            model_used=model_used,
             model_notes=quote.notes,
         )
 
-    # Unexpected dividend initiation on a previously verified non-payer
     if old_div == 0.0 and new_div > 0.0:
         return True, AnomalyRecord(
             exchange_ticker=exchange_ticker,
@@ -512,17 +612,16 @@ def evaluate_change(
             new_currency=new_curr,
             pct_change_display="N/A (from $0)",
             reason="Dividend initiated from $0.00",
+            model_used=model_used,
             model_notes=quote.notes,
         )
 
-    # Both 0.0 -> routine refresh
     if old_div == 0.0 and new_div == 0.0:
         return False, None
 
     pct_change = (new_div - old_div) / old_div
     pct_str = f"{pct_change:+.1%}"
 
-    # Unexpected currency switch on an existing dividend payer
     if old_curr and new_curr and old_curr != new_curr:
         return True, AnomalyRecord(
             exchange_ticker=exchange_ticker,
@@ -532,10 +631,10 @@ def evaluate_change(
             new_currency=new_curr,
             pct_change_display=pct_str,
             reason=f"Currency changed ({old_curr} -> {new_curr})",
+            model_used=model_used,
             model_notes=quote.notes,
         )
 
-    # > 50% jump or drop
     if abs(pct_change) > threshold:
         direction = "Spike" if pct_change > 0 else "Drop"
         return True, AnomalyRecord(
@@ -546,322 +645,19 @@ def evaluate_change(
             new_currency=new_curr,
             pct_change_display=pct_str,
             reason=f"{direction} exceeds ±{threshold:.0%} threshold",
+            model_used=model_used,
             model_notes=quote.notes,
         )
 
     return False, None
 
 
-def build_pr_markdown(anomalies: list[AnomalyRecord], today: date, model_name: str) -> str:
+def build_pr_markdown(anomalies: list[AnomalyRecord], today: date) -> str:
     override_default = (today + timedelta(days=90)).isoformat()
     lines = [
         "## ⚠️ Dividend Anomaly Review Required",
         "",
-        f"Automated dividend check (`{today.isoformat()}`, model: `{model_name}`) detected "
-        f"**{len(anomalies)}** change(s) exceeding the safety threshold (sudden drop to `$0`, "
-        f"change `> ±{ANOMALY_THRESHOLD:.0%}`, currency change, or unexpected initiation).",
-        "",
-        "Routine updates (if any) have already been committed directly to `main`. "
-        "The anomalies below were **withheld from `main`** for your review:",
-        "",
-        "| Ticker | Old Value | New Value | % Change | Currency | Flag Reason | Model Notes |",
-        "| :--- | ---: | ---: | ---: | :---: | :--- | :--- |",
-    ]
-
-    for a in anomalies:
-        curr_display = a.new_currency if (not a.old_currency or a.old_currency == a.new_currency) else f"{a.old_currency} → {a.new_currency}"
-        safe_notes = a.model_notes.replace("|", "/").replace("\n", " ").strip()
-        lines.append(
-            f"| `{a.exchange_ticker}` | `{a.old_value:.4f}` | `{a.new_value:.4f}` | "
-            f"**{a.pct_change_display}** | `{curr_display}` | {a.reason} | {safe_notes} |"
-        )
-
-    # Generate ready-to-paste suppression JSON for rejected false alarms
-    snippet_obj = {
-        a.exchange_ticker: {
-            "override_until": override_default,
-            "ignored_value": round(a.new_value, 4),
-            "tolerance_pct": 0.15,
-            "reason": f"Rejected false alarm ({a.reason})",
-        }
-        for a in anomalies
-    }
-
-    lines.extend(
-        [
-            "",
-            "### How to Respond",
-            "- **Accept changes (real dividend cut/hike/initiation):** Click **Merge pull request** to apply these values to `dividends.csv` on `main`.",
-            "- **Reject false alarm (e.g., special dividend or data glitch):** Click **Close pull request**, then add the relevant entry below to `ignored_alerts.json` on `main` so it is not re-flagged until `override_until` expires:",
-            "",
-            "```json",
-            json.dumps(snippet_obj, indent=2),
-            "```",
-        ]
-    )
-    return "\n".join(lines) + "\n"
-
-
-# =============================================================================
-# Selection & Orchestration
-# =============================================================================
-def select_due_indices(
-    rows: list[dict[str, str]],
-    today: date,
-    refresh_days: int,
-    force: bool,
-    limit: int,
-) -> list[int]:
-    """Return row indices eligible for refresh, sorted oldest-first (missing dates first)."""
-    cutoff = today - timedelta(days=refresh_days)
-    candidates: list[tuple[date, int]] = []
-
-    for idx, row in enumerate(rows):
-        last_dt = parse_iso_date(row.get("last_updated", ""))
-        if force or last_dt is None or last_dt <= cutoff:
-            sort_key = last_dt if last_dt is not None else date.min
-            candidates.append((sort_key, idx))
-
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    selected = [idx for _, idx in candidates]
-
-    if limit > 0:
-        selected = selected[:limit]
-    return selected
-
-
-def apply_quote_to_row(row: dict[str, str], quote: DividendQuote, today: date) -> dict[str, str]:
-    updated = dict(row)
-    updated["dividend_currency"] = quote.dividend_currency
-    updated["annual_dividend_per_share"] = f"{quote.annual_dividend_per_share:.4f}"
-    updated["dividend_yield"] = f"{quote.dividend_yield:.6f}"
-    updated["last_updated"] = today.isoformat()
-    return updated
-
-
-def parse_args() -> argparse.Namespace:
-    env_model = os.getenv("GEMINI_MODEL", "").strip() or MODEL_NAME
-    env_refresh_raw = os.getenv("REFRESH_DAYS", "").strip()
-    env_refresh = int(env_refresh_raw) if env_refresh_raw.isdigit() else REFRESH_DAYS
-
-    parser = argparse.ArgumentParser(
-        description="Automated dividend data updater powered by Gemini + Google Search Grounding."
-    )
-    parser.add_argument(
-        "--csv",
-        type=Path,
-        default=Path("dividends.csv"),
-        help="Path to dividends.csv (default: dividends.csv)",
-    )
-    parser.add_argument(
-        "--proposed-csv",
-        type=Path,
-        default=Path("proposed_dividends.csv"),
-        help="Output path for anomaly-proposed CSV (default: proposed_dividends.csv)",
-    )
-    parser.add_argument(
-        "--pr-body",
-        type=Path,
-        default=Path("anomaly_pr_body.md"),
-        help="Output path for anomaly PR Markdown summary (default: anomaly_pr_body.md)",
-    )
-    parser.add_argument(
-        "--ignored-alerts",
-        type=Path,
-        default=Path("ignored_alerts.json"),
-        help="Path to ignored_alerts.json suppression config (default: ignored_alerts.json)",
-    )
-    parser.add_argument(
-        "--model",
-        type=str,
-        default=env_model,
-        help=f"Gemini model name (default: {env_model}; env: GEMINI_MODEL)",
-    )
-    parser.add_argument(
-        "--refresh-days",
-        type=int,
-        default=env_refresh,
-        help=f"Days before a ticker is eligible for refresh (default: {env_refresh}; env: REFRESH_DAYS)",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=DEFAULT_LIMIT,
-        help=f"Max tickers to query in a single run; 0 = unlimited (default: {DEFAULT_LIMIT})",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Ignore --refresh-days and refresh all tickers (still respects --limit).",
-    )
-    parser.add_argument(
-        "--delay",
-        type=float,
-        default=DEFAULT_REQUEST_DELAY_SEC,
-        help=f"Seconds to pause between API requests (default: {DEFAULT_REQUEST_DELAY_SEC})",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Fetch and log results without modifying CSV or PR artifact files.",
-    )
-    return parser.parse_args()
-
-
-def main() -> int:
-    args = parse_args()
-    today = datetime.utcnow().date()
-
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        logger.error("GEMINI_API_KEY environment variable is missing.")
-        return 1
-
-    # Clean up any stale anomaly artifacts from previous local runs
-    if not args.dry_run:
-        for artifact in (args.proposed_csv, args.pr_body):
-            if artifact.exists():
-                artifact.unlink()
-
-    rows = load_csv(args.csv)
-    ignored_alerts = load_ignored_alerts(args.ignored_alerts)
-    due_indices = select_due_indices(
-        rows=rows,
-        today=today,
-        refresh_days=args.refresh_days,
-        force=args.force,
-        limit=args.limit,
-    )
-
-    logger.info(
-        "Loaded %d tickers | Model: %s | Refresh period: %d days | Due this run: %d (limit=%d, force=%s)",
-        len(rows),
-        args.model,
-        args.refresh_days,
-        len(due_indices),
-        args.limit,
-        args.force,
-    )
-
-    if not due_indices:
-        logger.info("All tickers are up to date. Nothing to do.")
-        return 0
-
-    client = genai.Client(api_key=api_key)
-
-    routine_rows = [dict(r) for r in rows]
-    anomaly_updates: dict[int, dict[str, str]] = {}
-    anomalies: list[AnomalyRecord] = []
-
-    routine_count = 0
-    suppressed_count = 0
-    failed_count = 0
-
-    for step, idx in enumerate(due_indices, start=1):
-        row = rows[idx]
-        exchange_ticker = row["exchange_ticker"]
-        exchange = row["exchange"]
-        ticker = row["ticker"]
-
-        logger.info("[%d/%d] Querying %s ...", step, len(due_indices), exchange_ticker)
-        try:
-            quote = fetch_dividend_with_retry(
-                client=client,
-                model_name=args.model,
-                exchange_ticker=exchange_ticker,
-                exchange=exchange,
-                ticker=ticker,
-                today=today,
-            )
-
-            is_anomaly, record = evaluate_change(row, quote)
-
-            if is_anomaly and record is not None:
-                suppressed, suppress_msg = is_alert_suppressed(
-                    exchange_ticker=exchange_ticker,
-                    new_value=quote.annual_dividend_per_share,
-                    today=today,
-                    ignored_alerts=ignored_alerts,
-                )
-                if suppressed:
-                    suppressed_count += 1
-                    logger.info(
-                        "  -> SUPPRESSED ANOMALY for %s: %.4f %s | %s",
-                        exchange_ticker,
-                        quote.annual_dividend_per_share,
-                        quote.dividend_currency,
-                        suppress_msg,
-                    )
-                else:
-                    anomalies.append(record)
-                    anomaly_updates[idx] = apply_quote_to_row(row, quote, today)
-                    logger.warning(
-                        "  -> FLAGGED ANOMALY for %s: %.4f %s -> %.4f %s (%s | %s)",
-                        exchange_ticker,
-                        record.old_value,
-                        record.old_currency or "N/A",
-                        record.new_value,
-                        record.new_currency,
-                        record.pct_change_display,
-                        record.reason,
-                    )
-            else:
-                routine_rows[idx] = apply_quote_to_row(row, quote, today)
-                routine_count += 1
-                logger.info(
-                    "  -> ROUTINE UPDATE for %s: %.4f %s (yield: %.2f%%) | %s",
-                    exchange_ticker,
-                    quote.annual_dividend_per_share,
-                    quote.dividend_currency,
-                    quote.dividend_yield * 100.0,
-                    quote.notes,
-                )
-
-        except Exception as exc:
-            failed_count += 1
-            logger.error("  -> FAILED %s: %s (skipping without aborting run)", exchange_ticker, exc)
-
-        if step < len(due_indices) and args.delay > 0:
-            time.sleep(args.delay)
-
-    # Persist updates
-    if args.dry_run:
-        logger.info("Dry-run enabled; no files were modified.")
-    else:
-        if routine_count > 0:
-            write_csv_atomic(args.csv, routine_rows)
-            logger.info("Wrote %d routine update(s) to %s.", routine_count, args.csv)
-
-        if anomalies:
-            # Build proposed CSV on top of the ALREADY routine-updated rows so the PR merges conflict-free
-            proposed_rows = [dict(r) for r in routine_rows]
-            for idx, updated_row in anomaly_updates.items():
-                proposed_rows[idx] = updated_row
-
-            write_csv_atomic(args.proposed_csv, proposed_rows)
-            pr_body = build_pr_markdown(anomalies, today, args.model)
-            args.pr_body.write_text(pr_body, encoding="utf-8")
-            logger.info(
-                "Staged %d flagged anomaly update(s) into %s and %s.",
-                len(anomalies),
-                args.proposed_csv,
-                args.pr_body,
-            )
-
-    logger.info(
-        "Run complete | Routine: %d | Flagged Anomalies: %d | Suppressed: %d | Failed: %d",
-        routine_count,
-        len(anomalies),
-        suppressed_count,
-        failed_count,
-    )
-
-    # Exit non-zero only if EVERY attempted ticker failed
-    if failed_count == len(due_indices) and len(due_indices) > 0:
-        logger.error("All %d ticker lookups failed.", failed_count)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        f"Automated dividend check (`{today.isoformat()}`) detected **{len(anomalies)}** change(s) "
+        f"exceeding the safety threshold (sudden drop to `$0`, change `> ±{ANOMALY_THRESHOLD:.0%}`, "
+        f"currency change, or unexpected initiation). All Simple-tier anomalies were automatically "
+        f"re-verified by `{COMPLEX_MODEL_NAME}` before openi
