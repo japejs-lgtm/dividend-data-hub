@@ -2,8 +2,8 @@ name: Update Dividend Data
 
 on:
   schedule:
-    # Runs daily at 06:15 UTC (tickers only refresh when older than REFRESH_DAYS).
-    # Change to '15 6 * * 1' if you prefer a single weekly Monday run.
+    # Runs daily at 06:15 UTC; with ~615 tickers and REFRESH_DAYS=14,
+    # --limit 45 keeps every ticker fresh while staying well within free search quotas.
     - cron: "15 6 * * *"
 
   workflow_dispatch:
@@ -11,15 +11,29 @@ on:
       limit:
         description: "Max tickers to update this run (0 = unlimited)"
         required: false
-        default: "35"
+        default: "45"
         type: string
       refresh_days:
         description: "Refresh tickers older than N days"
         required: false
-        default: "7"
+        default: "14"
         type: string
-      model:
-        description: "Override Gemini model (leave blank for default)"
+      tier:
+        description: "Which ticker bucket to process"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - simple
+          - complex
+      simple_model:
+        description: "Override Simple-tier model (blank = gemini-2.5-flash-lite)"
+        required: false
+        default: ""
+        type: string
+      complex_model:
+        description: "Override Complex-tier model (blank = gemini-3.5-flash-lite)"
         required: false
         default: ""
         type: string
@@ -61,10 +75,11 @@ jobs:
       - name: Run dividend updater
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ inputs.model || vars.GEMINI_MODEL || '' }}
-          REFRESH_DAYS: ${{ inputs.refresh_days || vars.REFRESH_DAYS || '7' }}
+          GEMINI_SIMPLE_MODEL: ${{ inputs.simple_model || vars.GEMINI_SIMPLE_MODEL || '' }}
+          GEMINI_COMPLEX_MODEL: ${{ inputs.complex_model || vars.GEMINI_COMPLEX_MODEL || '' }}
+          REFRESH_DAYS: ${{ inputs.refresh_days || vars.REFRESH_DAYS || '14' }}
         run: |
-          CMD=(python update_dividends.py --limit "${{ inputs.limit || '35' }}")
+          CMD=(python update_dividends.py --limit "${{ inputs.limit || '45' }}" --tier "${{ inputs.tier || 'all' }}")
           if [ "${{ inputs.force }}" = "true" ]; then
             CMD+=(--force)
           fi
