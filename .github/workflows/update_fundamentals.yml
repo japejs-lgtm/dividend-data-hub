@@ -1,0 +1,32 @@
+name: Update Fundamentals (EDGAR)
+
+on:
+  schedule:
+    - cron: "0 5 * * 1" # Runs every Sunday at 10 PM MST / 11 PM MDT (5 AM UTC Monday)
+  workflow_dispatch:     # Adds a manual "Run workflow" button in GitHub
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-fundamentals:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run SEC EDGAR fetcher
+        run: python fetch_edgar.py
+
+      - name: Commit and push fundamentals.csv
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add fundamentals.csv
+          git diff --staged --quiet || git commit -m "Auto-update fundamentals.csv from SEC EDGAR"
+          git push
