@@ -11,7 +11,7 @@ from datetime import datetime, date
 # ==============================================================================
 INPUT_CSV = "fundamentals_tickers.csv"
 OUTPUT_CSV = "fundamentals.csv"
-USER_AGENT = "VibeCodePortfolio japejs@gmail.com"  # <-- Put your email here
+USER_AGENT = "VibeCodePortfolio japejs@gmail.com"
 
 VALID_FORMS = {"10-K", "10-Q", "40-F", "20-F", "10-K/A", "10-Q/A", "40-F/A", "20-F/A"}
 ANNUAL_FORMS = {"10-K", "40-F", "20-F", "10-K/A", "40-F/A", "20-F/A"}
@@ -28,6 +28,11 @@ TAGS = {
     "Operating_Income": [
         ("us-gaap", "OperatingIncomeLoss"),
         ("ifrs-full", "ProfitLossFromOperatingActivities"),
+    ],
+    "PreTax_Income": [
+        ("us-gaap", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"),
+        ("us-gaap", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"),
+        ("ifrs-full", "ProfitLossBeforeTax"),
     ],
     "DA": [
         ("us-gaap", "DepreciationDepletionAndAmortization"),
@@ -63,16 +68,18 @@ TAGS = {
     ],
     "Long_Term_Debt": [
         ("us-gaap", "LongTermDebtNoncurrent"),
-        ("us-gaap", "LongTermDebtAndCapitalLeaseObligations"),
         ("us-gaap", "LongTermDebt"),
+        ("us-gaap", "LongTermDebtAndCapitalLeaseObligations"),
         ("ifrs-full", "NoncurrentBorrowings"),
         ("ifrs-full", "LongtermBorrowings"),
+        ("ifrs-full", "Borrowings"),
     ],
     "Short_Term_Debt": [
         ("us-gaap", "DebtCurrent"),
-        ("us-gaap", "ShortTermBorrowings"),
         ("us-gaap", "LongTermDebtCurrent"),
+        ("us-gaap", "ShortTermBorrowings"),
         ("us-gaap", "CommercialPaper"),
+        ("us-gaap", "OtherShortTermBorrowings"),
         ("ifrs-full", "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings"),
         ("ifrs-full", "ShorttermBorrowings"),
     ],
@@ -115,33 +122,58 @@ def fetch_company_facts(cik):
         return json.loads(raw.decode("utf-8"))
 
 
-def get_fact_entries(facts_json, tag_list, is_shares=False):
+def get_freshest_entries(facts_json, tag_list, is_shares=False):
+    """Evaluates ALL candidate tags and picks the one with the most recent filing end date."""
     facts = facts_json.get("facts", {})
+    best_entries = []
+    best_curr = None
+    best_max_end = ""
+
     for taxonomy, tag in tag_list:
         concept = facts.get(taxonomy, {}).get(tag)
         if not concept:
             continue
         units = concept.get("units", {})
+
+        entries = None
+        curr = None
         if is_shares:
             if "shares" in units and units["shares"]:
-                return units["shares"], "shares"
+                entries, curr = units["shares"], "shares"
         else:
-            # Prefer USD or CAD if present, otherwise first available currency
-            for curr in ("USD", "CAD"):
-                if curr in units and units[curr]:
-                    return units[curr], curr
-            for curr, vals in units.items():
-                if curr != "shares" and vals:
-                    return vals, curr
-    return [], None
+            for c in ("USD", "CAD"):
+                if c in units and units[c]:
+                    entries, curr = units[c], c
+                    break
+            if entries is None:
+                for c, vals in units.items():
+                    if c != "shares" and vals:
+                        entries, curr = vals, c
+                        break
+
+        if not entries:
+            continue
+
+        valid = [
+            e for e in entries
+            if e.get("form") in VALID_FORMS and e.get("end") and e.get("val") is not None
+        ]
+        if not valid:
+            continue
+
+        max_end = max(e["end"] for e in valid)
+        # Strictly greater keeps our priority list order when two tags share the exact same date
+        if max_end > best_max_end:
+            best_max_end = max_end
+            best_entries = valid
+            best_curr = curr
+
+    return best_entries, best_curr
 
 
 def compute_ttm(entries):
-    """Calculates TTM using: Latest FY + Latest YTD - Prior Year YTD."""
-    valid = [
-        e for e in entries
-        if e.get("form") in VALID_FORMS and e.get("start") and e.get("end") and e.get("val") is not None
-    ]
+    """Calculates TTM using: Direct TTM (if filed) else Latest FY + Latest YTD - Prior Year YTD."""
+    valid = [e for e in entries if e.get("start") and e.get("end") and e.get("val") is not None]
     if not valid:
         return None, None, None
 
@@ -153,19 +185,22 @@ def compute_ttm(entries):
             dedup[key] = e
     items = list(dedup.values())
 
-    # 1. Find most recent annual period (330 to 380 days)
-    annuals = []
-    for e in items:
-        days = (parse_date(e["end"]) - parse_date(e["start"])).days
-        if 330 <= days <= 380 and e.get("form") in ANNUAL_FORMS:
-            annuals.append(e)
-    if not annuals:
+    # 1. Check if company directly files a 12-month period (e.g., AMZN files direct TTM in 10-Q)
+    twelve_month = [
+        e for e in items
+        if 330 <= (parse_date(e["end"]) - parse_date(e["start"])).days <= 380
+    ]
+    if not twelve_month:
         return None, None, None
 
-    latest_fy = max(annuals, key=lambda x: x["end"])
+    latest_12m = max(twelve_month, key=lambda x: x["end"])
+    latest_12m_end = parse_date(latest_12m["end"])
+
+    # 2. Check for an even newer YTD period starting right after latest_12m ended
+    annuals = [e for e in twelve_month if e.get("form") in ANNUAL_FORMS]
+    latest_fy = max(annuals, key=lambda x: x["end"]) if annuals else latest_12m
     fy_end = parse_date(latest_fy["end"])
 
-    # 2. Check for a newer YTD period starting right after latest_fy ended
     ytds = []
     for e in items:
         s_date = parse_date(e["start"])
@@ -177,9 +212,12 @@ def compute_ttm(entries):
     if ytds:
         latest_ytd = max(ytds, key=lambda x: x["end"])
         ytd_end = parse_date(latest_ytd["end"])
-        ytd_days = (ytd_end - parse_date(latest_ytd["start"])).days
+        # If the direct 12-month figure is already as fresh as the latest YTD, use it directly
+        if latest_12m_end >= ytd_end:
+            mode = "EDGAR_FY" if latest_12m.get("form") in ANNUAL_FORMS else "EDGAR_TTM"
+            return latest_12m["val"], latest_12m["end"], mode
 
-        # 3. Find matching prior-year YTD period
+        ytd_days = (ytd_end - parse_date(latest_ytd["start"])).days
         prev_matches = []
         for e in items:
             e_date = parse_date(e["end"])
@@ -193,18 +231,15 @@ def compute_ttm(entries):
             ttm_val = latest_fy["val"] + latest_ytd["val"] - prev_ytd["val"]
             return ttm_val, latest_ytd["end"], "EDGAR_TTM"
 
-    return latest_fy["val"], latest_fy["end"], "EDGAR_FY"
+    mode = "EDGAR_FY" if latest_12m.get("form") in ANNUAL_FORMS else "EDGAR_TTM"
+    return latest_12m["val"], latest_12m["end"], mode
 
 
 def compute_instant(entries):
     """Gets the most recent balance sheet / share count figure."""
-    valid = [
-        e for e in entries
-        if e.get("form") in VALID_FORMS and e.get("end") and e.get("val") is not None
-    ]
-    if not valid:
+    if not entries:
         return None, None
-    latest = max(valid, key=lambda x: (x["end"], x.get("filed", "")))
+    latest = max(entries, key=lambda x: (x["end"], x.get("filed", "")))
     return latest["val"], latest["end"]
 
 
@@ -242,23 +277,23 @@ def process_ticker(row):
         }
 
     # Flow metrics (TTM)
-    rev_entries, rev_curr = get_fact_entries(facts_json, TAGS["Revenue"])
+    rev_entries, rev_curr = get_freshest_entries(facts_json, TAGS["Revenue"])
     rev, period_end, source_mode = compute_ttm(rev_entries)
 
-    op_entries, op_curr = get_fact_entries(facts_json, TAGS["Operating_Income"])
+    op_entries, op_curr = get_freshest_entries(facts_json, TAGS["Operating_Income"])
     op_inc, op_end, _ = compute_ttm(op_entries)
 
-    da_entries, _ = get_fact_entries(facts_json, TAGS["DA"])
+    da_entries, _ = get_freshest_entries(facts_json, TAGS["DA"])
     da, _, _ = compute_ttm(da_entries)
 
-    capex_entries, _ = get_fact_entries(facts_json, TAGS["Total_CapEx"])
+    capex_entries, _ = get_freshest_entries(facts_json, TAGS["Total_CapEx"])
     capex_raw, _, _ = compute_ttm(capex_entries)
     capex = abs(capex_raw) if capex_raw is not None else None
 
-    int_exp_entries, _ = get_fact_entries(facts_json, TAGS["Interest_Expense"])
+    int_exp_entries, _ = get_freshest_entries(facts_json, TAGS["Interest_Expense"])
     int_exp, _, _ = compute_ttm(int_exp_entries)
 
-    int_inc_entries, _ = get_fact_entries(facts_json, TAGS["Interest_Income"])
+    int_inc_entries, _ = get_freshest_entries(facts_json, TAGS["Interest_Income"])
     int_inc, _, _ = compute_ttm(int_inc_entries)
 
     if int_exp is not None or int_inc is not None:
@@ -266,31 +301,42 @@ def process_ticker(row):
     else:
         net_interest = None
 
-    tax_entries, _ = get_fact_entries(facts_json, TAGS["Income_Tax"])
+    # Fallback: derive Operating Income from PreTax_Income + Net_Interest (common for 40-F / IFRS)
+    derived_opinc = False
+    if op_inc is None:
+        pt_entries, _ = get_freshest_entries(facts_json, TAGS["PreTax_Income"])
+        pretax, pt_end, _ = compute_ttm(pt_entries)
+        if pretax is not None:
+            op_inc = pretax + (net_interest or 0)
+            op_end = op_end or pt_end
+            derived_opinc = True
+
+    tax_entries, _ = get_freshest_entries(facts_json, TAGS["Income_Tax"])
     inc_tax, _, _ = compute_ttm(tax_entries)
 
     # Balance sheet / instant metrics
-    lt_debt_entries, _ = get_fact_entries(facts_json, TAGS["Long_Term_Debt"])
+    lt_debt_entries, _ = get_freshest_entries(facts_json, TAGS["Long_Term_Debt"])
     lt_debt, _ = compute_instant(lt_debt_entries)
 
-    st_debt_entries, _ = get_fact_entries(facts_json, TAGS["Short_Term_Debt"])
+    st_debt_entries, _ = get_freshest_entries(facts_json, TAGS["Short_Term_Debt"])
     st_debt, _ = compute_instant(st_debt_entries)
 
-    cash_entries, _ = get_fact_entries(facts_json, TAGS["Cash"])
+    cash_entries, _ = get_freshest_entries(facts_json, TAGS["Cash"])
     cash, _ = compute_instant(cash_entries)
 
-    sti_entries, _ = get_fact_entries(facts_json, TAGS["Short_Term_Investments"])
+    sti_entries, _ = get_freshest_entries(facts_json, TAGS["Short_Term_Investments"])
     sti, _ = compute_instant(sti_entries)
 
-    if lt_debt is not None or st_debt is not None or cash is not None:
+    # Only compute Net Debt if at least one debt tag was found (prevents fake negative net debt)
+    if lt_debt is not None or st_debt is not None:
         total_debt = (lt_debt or 0) + (st_debt or 0)
         total_cash = (cash or 0) + (sti or 0)
         net_debt = total_debt - total_cash
     else:
         net_debt = None
 
-    # Shares outstanding (TTM diluted preferred, else instant)
-    shares_entries, _ = get_fact_entries(facts_json, TAGS["Shares_Out"], is_shares=True)
+    # Shares outstanding
+    shares_entries, _ = get_freshest_entries(facts_json, TAGS["Shares_Out"], is_shares=True)
     shares, _ = compute_instant(shares_entries)
 
     report_curr = rev_curr or op_curr or row.get("Currency", "")
@@ -299,11 +345,16 @@ def process_ticker(row):
     missing = [
         name for name, val in [
             ("Rev", rev), ("OpInc", op_inc), ("DA", da),
-            ("CapEx", capex), ("Tax", inc_tax), ("Shares", shares),
+            ("CapEx", capex), ("Tax", inc_tax), ("NetDebt", net_debt), ("Shares", shares),
         ]
         if val is None
     ]
-    flag = "OK" if not missing else f"MISSING: {','.join(missing)}"
+    if missing:
+        flag = f"MISSING: {','.join(missing)}"
+    elif derived_opinc:
+        flag = "OK (OpInc derived)"
+    else:
+        flag = "OK"
 
     print(f"[OK] {ticker} | {report_curr} | {final_period} | {source_mode} | {flag}")
 
@@ -334,7 +385,6 @@ def main():
         "Data_Source", "Last_Updated", "Flag",
     ]
 
-    # Preserve any existing non-EDGAR rows (e.g., CANADA_AI) if fundamentals.csv exists
     existing_rows = {}
     if os.path.exists(OUTPUT_CSV):
         with open(OUTPUT_CSV, "r", newline="", encoding="utf-8") as f:
@@ -348,7 +398,7 @@ def main():
         if row.get("Source", "").strip().upper() == "EDGAR" and row.get("CIK", "").strip():
             result = process_ticker(row)
             existing_rows[result["Ticker"]] = result
-            time.sleep(0.15)  # Stay safely under SEC's 10 requests/second limit
+            time.sleep(0.15)
 
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
